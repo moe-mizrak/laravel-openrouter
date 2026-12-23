@@ -397,6 +397,47 @@ class OpenRouterAPITest extends TestCase
         $this->assertNotNull(Arr::get($response[0]->choices[0], 'delta'));
     }
 
+    #[Test]
+    public function it_preserves_a_chunk_split_inside_the_data_prefix(): void
+    {
+        LaravelOpenRouter::resetStreamingBuffer();
+
+        $this->assertSame([], LaravelOpenRouter::filterStreamingResponse('da'));
+
+        $response = LaravelOpenRouter::filterStreamingResponse('ta: '.substr($this->streamChunk('hi'), 6));
+
+        $this->assertSame('hi', Arr::get($response[0]->choices[0], 'delta.content'));
+    }
+
+    #[Test]
+    public function it_does_not_buffer_a_complete_malformed_data_line(): void
+    {
+        LaravelOpenRouter::resetStreamingBuffer();
+
+        $this->assertSame([], LaravelOpenRouter::filterStreamingResponse("data: not-json\n\n"));
+
+        $response = LaravelOpenRouter::filterStreamingResponse($this->streamChunk('ok'));
+
+        $this->assertSame('ok', Arr::get($response[0]->choices[0], 'delta.content'));
+    }
+
+    #[Test]
+    public function it_scopes_the_buffer_to_a_stream(): void
+    {
+        LaravelOpenRouter::resetStreamingBuffer();
+        LaravelOpenRouter::filterStreamingResponse('data: {"id"');
+        LaravelOpenRouter::resetStreamingBuffer();
+
+        $response = LaravelOpenRouter::filterStreamingResponse($this->streamChunk('fresh'));
+        $this->assertSame('fresh', Arr::get($response[0]->choices[0], 'delta.content'));
+
+        // [DONE] also ends the stream, discarding any trailing fragment.
+        $this->assertSame([], LaravelOpenRouter::filterStreamingResponse("data: [DONE]\nda"));
+
+        $response = LaravelOpenRouter::filterStreamingResponse($this->streamChunk('next'));
+        $this->assertSame('next', Arr::get($response[0]->choices[0], 'delta.content'));
+    }
+
     private function streamChunk(string $content): string
     {
         return 'data: '.json_encode([

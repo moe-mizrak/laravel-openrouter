@@ -22,7 +22,7 @@ use ReflectionException;
  */
 final class OpenRouterHelper
 {
-    private static string $buffer = '';
+    private string $buffer = '';
 
     /**
      * Forms the response as ResponseData including id, model, object created, choices and usage if exits.
@@ -146,18 +146,30 @@ final class OpenRouterHelper
     }
 
     /**
+     * Discard any buffered partial line. Call this when starting a new
+     * stream on a reused instance so fragments cannot leak between streams.
+     */
+    public function resetStreamingBuffer(): void
+    {
+        $this->buffer = '';
+    }
+
+    /**
      * It filters streaming response string so that response string is mapped into ResponseData.
      *
      * @throws ReflectionException
      */
     public function filterStreamingResponse(string $streamingResponse): array
     {
-        $streamingResponse = self::$buffer.$streamingResponse;
-        self::$buffer = '';
+        $streamingResponse = $this->buffer.$streamingResponse;
+        $this->buffer = '';
 
         $responseDataArray = [];
 
-        foreach (explode("\n", $streamingResponse) as $line) {
+        $lines = explode("\n", $streamingResponse);
+
+        foreach ($lines as $index => $line) {
+            $isLastLine = $index === array_key_last($lines);
             $line = rtrim($line, "\r");
 
             // Skip blank lines and SSE keep-alive comments.
@@ -166,6 +178,12 @@ final class OpenRouterHelper
             }
 
             if (! str_starts_with($line, 'data:')) {
+                if ($isLastLine) {
+                    // A chunk may end inside the 'data:' prefix (e.g. 'da'),
+                    // so preserve the incomplete line for the next chunk.
+                    $this->buffer = $line;
+                }
+
                 continue;
             }
 
@@ -173,16 +191,20 @@ final class OpenRouterHelper
 
             // Skip the stream terminator instead of buffering it into the next response.
             if ($payload === '[DONE]') {
-                self::$buffer = '';
-
-                continue;
+                $this->buffer = '';
+                break;
             }
 
             try {
                 $data = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
             } catch (JsonException) {
-                // The chunk was split across reads; buffer it until the rest arrives.
-                self::$buffer = $line;
+                                if ($isLastLine) {
+                    // The chunk was split across reads; buffer the
+                    // unterminated line until the rest arrives. A complete
+                    // malformed line is dropped instead of corrupting the
+                    // following chunk.
+                    $this->buffer = $line;
+                }
 
                 continue;
             }
