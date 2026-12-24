@@ -398,6 +398,123 @@ class OpenRouterAPITest extends TestCase
     }
 
     #[Test]
+    public function it_preserves_a_chunk_split_inside_the_data_prefix(): void
+    {
+        LaravelOpenRouter::resetStreamingBuffer();
+
+        $this->assertSame([], LaravelOpenRouter::filterStreamingResponse('da'));
+
+        $response = LaravelOpenRouter::filterStreamingResponse('ta: '.substr($this->streamChunk('hi'), 6));
+
+        $this->assertSame('hi', Arr::get($response[0]->choices[0], 'delta.content'));
+    }
+
+    #[Test]
+    public function it_does_not_buffer_a_complete_malformed_data_line(): void
+    {
+        LaravelOpenRouter::resetStreamingBuffer();
+
+        $this->assertSame([], LaravelOpenRouter::filterStreamingResponse("data: not-json\n\n"));
+
+        $response = LaravelOpenRouter::filterStreamingResponse($this->streamChunk('ok'));
+
+        $this->assertSame('ok', Arr::get($response[0]->choices[0], 'delta.content'));
+    }
+
+    #[Test]
+    public function it_scopes_the_buffer_to_a_stream(): void
+    {
+        LaravelOpenRouter::resetStreamingBuffer();
+        LaravelOpenRouter::filterStreamingResponse('data: {"id"');
+        LaravelOpenRouter::resetStreamingBuffer();
+
+        $response = LaravelOpenRouter::filterStreamingResponse($this->streamChunk('fresh'));
+        $this->assertSame('fresh', Arr::get($response[0]->choices[0], 'delta.content'));
+
+        // [DONE] also ends the stream, discarding any trailing fragment.
+        $this->assertSame([], LaravelOpenRouter::filterStreamingResponse("data: [DONE]\nda"));
+
+        $response = LaravelOpenRouter::filterStreamingResponse($this->streamChunk('next'));
+        $this->assertSame('next', Arr::get($response[0]->choices[0], 'delta.content'));
+    }
+
+    private function streamChunk(string $content): string
+    {
+        return 'data: '.json_encode([
+            'id' => 'gen-123',
+            'object' => 'chat.completion.chunk',
+            'created' => 1234567890,
+            'model' => 'test-model',
+            'choices' => [
+                [
+                    'index' => 0,
+                    'delta' => ['content' => $content],
+                    'finish_reason' => null,
+                ],
+            ],
+        ], JSON_THROW_ON_ERROR)."\n\n";
+    }
+
+    #[Test]
+    public function it_ignores_keep_alive_comments_and_done_terminator_in_streaming_response()
+    {
+        $response = LaravelOpenRouter::filterStreamingResponse(": OPENROUTER PROCESSING\n\n".$this->streamChunk('Hello')."data: [DONE]\n\n");
+
+        $this->assertCount(1, $response);
+        $this->assertSame('Hello', Arr::get($response[0]->choices[0], 'delta.content'));
+
+        // The [DONE] terminator must not leak into the next response.
+        $next = LaravelOpenRouter::filterStreamingResponse($this->streamChunk('World'));
+
+        $this->assertCount(1, $next);
+        $this->assertSame('World', Arr::get($next[0]->choices[0], 'delta.content'));
+    }
+
+    #[Test]
+    public function it_handles_crlf_line_endings_in_streaming_response()
+    {
+        $response = LaravelOpenRouter::filterStreamingResponse(str_replace("\n", "\r\n", $this->streamChunk('Hello')));
+
+        $this->assertCount(1, $response);
+        $this->assertSame('Hello', Arr::get($response[0]->choices[0], 'delta.content'));
+    }
+
+    #[Test]
+    public function it_buffers_streaming_chunks_split_across_reads()
+    {
+        $chunk = $this->streamChunk('Hello');
+        $split = (int) (strlen($chunk) / 2);
+
+        $this->assertSame([], LaravelOpenRouter::filterStreamingResponse(substr($chunk, 0, $split)));
+
+        $response = LaravelOpenRouter::filterStreamingResponse(substr($chunk, $split));
+
+        $this->assertCount(1, $response);
+        $this->assertSame('Hello', Arr::get($response[0]->choices[0], 'delta.content'));
+    }
+
+    #[Test]
+    public function it_returns_error_data_for_mid_stream_errors()
+    {
+        $error = 'data: '.json_encode([
+            'error' => [
+                'code' => 502,
+                'message' => 'Provider returned error',
+                'metadata' => ['provider_name' => 'test-provider'],
+            ],
+        ], JSON_THROW_ON_ERROR)."\n\n";
+
+        $response = LaravelOpenRouter::filterStreamingResponse($this->streamChunk('Hello').$error."data: [DONE]\n\n");
+
+        $this->assertCount(2, $response);
+        $this->assertSame('Hello', Arr::get($response[0]->choices[0], 'delta.content'));
+        $this->assertInstanceOf(ErrorData::class, $response[1]);
+        $this->assertSame(502, $response[1]->code);
+        $this->assertSame('Provider returned error', $response[1]->message);
+        $this->assertSame(['provider_name' => 'test-provider'], $response[1]->metadata);
+    }
+
+    #[Test]
     public function it_responds_error_data_when_stream_request_is_made_to_chat_completion_function()
     {
         /* SETUP */

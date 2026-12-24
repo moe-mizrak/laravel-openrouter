@@ -8,6 +8,7 @@ use Illuminate\Support\Arr;
 use JsonException;
 use MoeMizrak\LaravelOpenrouter\DTO\CompletionTokensDetailsData;
 use MoeMizrak\LaravelOpenrouter\DTO\CostResponseData;
+use MoeMizrak\LaravelOpenrouter\DTO\ErrorData;
 use MoeMizrak\LaravelOpenrouter\DTO\LimitResponseData;
 use MoeMizrak\LaravelOpenrouter\DTO\PromptTokensDetailsData;
 use MoeMizrak\LaravelOpenrouter\DTO\RateLimitData;
@@ -21,7 +22,7 @@ use ReflectionException;
  */
 final class OpenRouterHelper
 {
-    private static string $buffer = '';
+    private string $buffer = '';
 
     /**
      * Forms the response as ResponseData including id, model, object created, choices and usage if exits.
@@ -145,63 +146,84 @@ final class OpenRouterHelper
     }
 
     /**
+     * Discard any buffered partial line. Call this when starting a new
+     * stream on a reused instance so fragments cannot leak between streams.
+     */
+    public function resetStreamingBuffer(): void
+    {
+        $this->buffer = '';
+    }
+
+    /**
      * It filters streaming response string so that response string is mapped into ResponseData.
      *
      * @throws ReflectionException
      */
     public function filterStreamingResponse(string $streamingResponse): array
     {
-        // Prepend any leftover data from the previous iteration
-        $streamingResponse = self::$buffer . $streamingResponse;
-        // Clear buffer
-        self::$buffer = '';
-
-        $lines = explode("\n", $streamingResponse);
+        $streamingResponse = $this->buffer.$streamingResponse;
+        $this->buffer = '';
 
         $responseDataArray = [];
 
-        // Flag to indicate if the first line is a complete JSON
-        $firstLineComplete = false;
+        $lines = explode("\n", $streamingResponse);
 
-        foreach ($lines as $line) {
-            if (str_starts_with($line, 'data: ')) {
-                // Remove "data: " prefix
-                $jsonData = substr($line, strlen('data: '));
+        foreach ($lines as $index => $line) {
+            $isLastLine = $index === array_key_last($lines);
+            $line = rtrim($line, "\r");
 
-                try {
-                    $data = json_decode($jsonData, true, 512, JSON_THROW_ON_ERROR);
-                    $responseDataArray[] = $this->formChatResponse($data);
-                    $firstLineComplete = true;
-                } catch (JsonException $e) {
-                    // If JSON decoding fails, buffer the line and continue
-                    self::$buffer = $line;
-
-                    continue;
-                }
-            } elseif (trim($line) === '' && ! empty(self::$buffer)) {
-                // If the line is empty and there's something in the buffer, try to process the buffer
-                try {
-                    $data = json_decode(self::$buffer, true, 512, JSON_THROW_ON_ERROR);
-                    $responseDataArray[] = $this->formChatResponse($data);
-                    self::$buffer = ''; // Clear buffer after successful processing
-                } catch (JsonException $e) {
-                    // If JSON decoding fails, retain the buffer for next iteration
-                    continue;
-                }
-            } elseif (! str_starts_with($line, 'data: ') && ! empty(trim($line))) {
-                // If the line doesn't start with 'data: ', it might be part of a multiline JSON or a partial line
-                if (! $firstLineComplete) {
-                    // If it's the first line and not complete, assume it's part of the first JSON object
-                    self::$buffer = $line;
-                    $firstLineComplete = true; // Set flag to true after buffering incomplete first line
-                } else {
-                    // If it's not the first line or the first line is complete, buffer it for next iteration
-                    self::$buffer .= $line;
-                }
-            } else {
-                // Line does not contain 'data: ' and is not part of a multiline JSON, likely incomplete
-                self::$buffer .= $line;
+            // Skip blank lines and SSE keep-alive comments.
+            if ($line === '' || str_starts_with($line, ':')) {
+                continue;
             }
+
+            if (! str_starts_with($line, 'data:')) {
+                if ($isLastLine) {
+                    // A chunk may end inside the 'data:' prefix (e.g. 'da'),
+                    // so preserve the incomplete line for the next chunk.
+                    $this->buffer = $line;
+                }
+
+                continue;
+            }
+
+            $payload = ltrim(substr($line, strlen('data:')));
+
+            // Skip the stream terminator instead of buffering it into the next response.
+            if ($payload === '[DONE]') {
+                $this->buffer = '';
+                break;
+            }
+
+            try {
+                $data = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+            } catch (JsonException) {
+                                if ($isLastLine) {
+                    // The chunk was split across reads; buffer the
+                    // unterminated line until the rest arrives. A complete
+                    // malformed line is dropped instead of corrupting the
+                    // following chunk.
+                    $this->buffer = $line;
+                }
+
+                continue;
+            }
+
+            if (! is_array($data)) {
+                continue;
+            }
+
+            if (isset($data['error']) && is_array($data['error'])) {
+                $responseDataArray[] = new ErrorData(
+                    code: (int) ($data['error']['code'] ?? 0),
+                    message: (string) ($data['error']['message'] ?? 'Unknown streaming error'),
+                    metadata: isset($data['error']['metadata']) && is_array($data['error']['metadata']) ? $data['error']['metadata'] : null,
+                );
+
+                continue;
+            }
+
+            $responseDataArray[] = $this->formChatResponse($data);
         }
 
         return $responseDataArray;

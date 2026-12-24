@@ -157,4 +157,12 @@ final class OpenRouterRequest extends OpenRouterAPI
     {
         return $this->openRouterHelper->filterStreamingResponse($streamingResponse);
     }
+
+    /**
+     * Discard any buffered partial streaming line before starting a new stream.
+     */
+    public function resetStreamingBuffer(): void
+    {
+        $this->openRouterHelper->resetStreamingBuffer();
+    }
 }
