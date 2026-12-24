@@ -26,7 +26,7 @@
     },
     "require-dev": {
         "mockery/mockery": "^1.6",
-        "orchestra/testbench": "^9.9",
+        "orchestra/testbench": "^10.0 || ^11.0",
         "phpunit/phpunit": "^11.5",
         "laravel/pint": "^1.29"
     },
